@@ -7,52 +7,52 @@
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/ioctl.h>
+#include <linux/slab.h>
 
 #define DEVICE_COUNT 1
 #define CDEV_NAME "fifo_analog"
 #define CLASS_NAME "fifo_class"
+#define DEVICE_NAME "fifo_analog"
 #define BUF_SIZE 4
 
-#define FIFO_BUF_IS_EMPTY(dev) \
-	((dev)->tail - (dev)->head) == 0 \
-
-#define FIFO_BUF_IS_FULL(dev) \
-        ((dev)->tail - (dev)->head) == BUF_SIZE \
+#define FIFO_BUF_IS_EMPTY(dev) ((dev)->tail == (dev)->head) 
+#define FIFO_BUF_IS_FULL(dev) (((dev)->tail + 1) % BUF_SIZE == (dev)->head) //для кольцевого буфера
 
 //struct for fifo analog cdev
-
 struct fifo_cdev {
 	struct mutex lock;
-
 	char* buf;
 	size_t head;
 	size_t tail;
 	size_t size;	
-
-	wait_queue_head_t* read_queue;	
-	wait_queue_head_t* write_queue;
+	wait_queue_head_t read_queue;	
+	wait_queue_head_t write_queue;
 };
 
 void clear_fifo(struct fifo_cdev* fifo) {
         if (!fifo) return;
         kfree(fifo->buf);
-	mutex_destroy(fifo->lock);
+	mutex_destroy(&fifo->lock);
         kfree(fifo);
 }
 
-struct fifo_cdev* fifo_init() {
+struct fifo_cdev* alloc_fifo(void) {
         struct fifo_cdev* fifo = kzalloc(sizeof(struct fifo_cdev), GFP_KERNEL);
         if (!fifo) return NULL;
-        char* buf = kzalloc(sizeof(char) * BUF_SIZE);
+
+        char* buf = kzalloc(sizeof(char) * BUF_SIZE, GFP_KERNEL);
         if (!buf) {
                 kfree(fifo);
                 return NULL;
         }
-        init_waitqueue_head(&dev->read_queue);
-        init_waitqueue_head(&dev->write_queue);
+
+        init_waitqueue_head(&fifo->read_queue);
+        init_waitqueue_head(&fifo->write_queue);
         fifo->buf = buf;
         fifo->size = BUF_SIZE;
-	mutex_init(dev->lock);
+	fifo->head = 0;
+    	fifo->tail = 0;
+	mutex_init(&fifo->lock);
         return fifo;
 }
 
@@ -68,23 +68,11 @@ static int fifo_open(struct inode* inode, struct file* file) {
 	try_module_get(THIS_MODULE); //защита от случайного удаления модуля, пока он используется
 
 	while (atomic_cmpxchg(&already_open, 0, 1)) {
-		int is_sig;
-
-		//проверям, неблокируемый ли сигнал, если да, завершаем проц
+		//проверяю, неблокируемый ли сигнал, если да, завершаю проц
 		if (wait_event_interruptible(waitq, !atomic_read(&already_open))) {
+			module_put(THIS_MODULE);
 			return -ERESTARTSYS;
-		}
-		
-		//устревший способ проверки на неблокирующий сигнал(из методички), заменил на проверку возв знач wait_ev_interrupt
-		/*for (int i = 0; i < _NSIG_WORDS && !is_sig; i++) {
-			is_sig = current->pending.signal.sig[i] & ~current->blocked.sig[i];
-		}
-			
-		if (is_sig) {
-			module_put(THIS_MODULE); //пропускаем fifo_close, поэтому нужно уменьшить счетчик использований
-			return -EINTR;
-		}*/ 
-	
+		}	
 	}	
 
 	return 0;
@@ -97,28 +85,45 @@ static int fifo_close(struct inode* inode, struct file* file) {
 	return 0;
 }
 
-static int fifo_read(struct file* file, char __user *buf, size_t count, loff_t *offset) {
+static ssize_t fifo_read(struct file* file, char __user *buf, size_t count, loff_t *offset) {
 	struct fifo_cdev *dev = fifo_cdev; 
-	int bytes_read = 0, err = 0;
+	ssize_t bytes_read = 0;
+       	int err = 0;
+
+	if (mutex_lock_interruptible(&dev->lock)) {
+                return -ERESTARTSYS;
+        }
 
 	while (FIFO_BUF_IS_EMPTY(dev)) {
+		mutex_unlock(&dev->lock);
+
 		if (wait_event_interruptible(dev->read_queue, !FIFO_BUF_IS_EMPTY(dev))) {
 			return -ERESTARTSYS;
 		}
+
+		if (mutex_lock_interruptible(&dev->lock)) {
+                	return -ERESTARTSYS;
+        	}	
 	}
-
-	if (mutex_lock_interruptible(&dev->lock)) {
-		return -ERESTARTSYS;
-	}	
 	
-	while (bytes_read < count && (dev->tail - dev->head) > 0 ) {
-		size_t chunk = min(count, dev->tail - dev->head);
+	while (bytes_read < count && !FIFO_BUF_IS_EMPTY(dev)) {
+		size_t chunk, available;
 
-		if (copy_to_user(buf, dev->buf + buf->head, chunk)) {
+		if (dev->head < dev->tail) {
+			available = dev->tail - dev->head;
+		}
+		else {
+			available = dev->size - dev->head;
+		}
+
+		chunk = min(count - bytes_read, available);
+
+		if (copy_to_user(buf + bytes_read, dev->buf + dev->head, chunk)) {
 			err = -EFAULT;
 			break;
 		}
-		dev->head += chunk;
+
+		dev->head += (dev->head + chunk) % dev->size;
 		bytes_read += chunk;
 	}
 
@@ -130,31 +135,53 @@ static int fifo_read(struct file* file, char __user *buf, size_t count, loff_t *
 
 	if (err) return err;
 
-	return byted_read;
+	return bytes_read;
 }
 
-static int fifo_write(struct file* file, char __user *buf, size_t count, loff_t *offset) {
+static ssize_t fifo_write(struct file* file, const char __user *buf, size_t count, loff_t *offset) {
 	struct fifo_cdev *dev = fifo_cdev;
-	int bytes_write = 0, err = 0;
-
-	while (FIFO_BUF_IS_FULL(dev)) {
-		if (wait_event_interruptible(dev->write_queue, !FIFO_BUF_IS_FULL(dev))) {
-			return -ERESTARTSYS;
-		}
-	}
+	ssize_t bytes_write = 0;
+	int err = 0;
+	size_t free_space;
 
 	if (mutex_lock_interruptible(&dev->lock)) {
                 return -ERESTARTSYS;
         }
 
-	while (bytes_write < count && (dev->tail - dev->head) > 0) {
-		int chunk = min(tail - head, count);
-		if (copy_from_user(dev->buf + dev->tail, buf, chunk)) {
+	while (FIFO_BUF_IS_FULL(dev)) {
+		mutex_unlock(&dev->lock);
+
+		if (wait_event_interruptible(dev->write_queue, !FIFO_BUF_IS_FULL(dev))) {
+			return -ERESTARTSYS;
+		}
+
+		if (mutex_lock_interruptible(&dev->lock)) {
+        	        return -ERESTARTSYS;
+	        }
+	}
+
+	while (bytes_write < count && !FIFO_BUF_IS_FULL(dev)) {
+		size_t chunk, available;
+
+		if (dev->tail >= dev->head) {
+			available = dev->size - dev->tail;
+			if (dev->head == 0) {
+				available--; //&&&&&
+			}
+		}
+		else {
+			available = dev->head - dev->tail - 1; //&&&&&&&
+		}
+
+		chunk = min(count - bytes_write, available);
+
+		if (copy_from_user(dev->buf + dev->tail, buf + bytes_write, chunk)) {
 			err = -EFAULT;
                         break;
 		}
+
 		bytes_write += chunk;
-		dev->tail += chunk;
+		dev->tail = (dev->tail + chunk) % dev->size;
 	}
 
 	if (bytes_write > 0) {
@@ -172,9 +199,9 @@ static int fifo_write(struct file* file, char __user *buf, size_t count, loff_t 
 struct file_operations fops = {
 	.owner = THIS_MODULE,
 	.open = fifo_open,
-	.close = fifo_close,
+	.release = fifo_close,
 	.read = fifo_read,
-	.write = fifo_write
+	.write = fifo_write,
 };
 
 static dev_t dev_nums; //major minor pair struct
@@ -182,42 +209,40 @@ static struct class *fifo_class; //благодаря ему автоматич�
 static struct device* fifo_device; //каждое устройства в linux представлено таким объектом
 static struct cdev cdev; //главный файл символьного устр., связываю major номер и fops
 
-static struct fifo_cdev* fifo_cdev;
-
-int __init fifo_init() {
+static int __init fifo_init(void) {
 	int error;
-	int alloc_res = alloc_chardev_region(&dev_nums, 0, DEVICE_COUNT, CDEV_NAME); //регитсрую major и minor номеры в ядре
+	int alloc_res = alloc_chrdev_region(&dev_nums, 0, DEVICE_COUNT, CDEV_NAME); //регитсрую major и minor номеры в ядре
 	if (alloc_res < 0) {
-		pr_info("failed to allocate device number\n");
+		pr_err("failed to allocate device number\n");
 		error = alloc_res;
 		goto unregister;
 	}
 	
-	fifo_class = class_create(THIS_MODULE, CLASS_NAME);
+	fifo_class = class_create(CLASS_NAME);
 	if (IS_ERR(fifo_class)) { //IS_ERR макросс для проверки создания классов модулей
-		pr_info("failed to create device class\n");
-		error = PTR_ERROR(fifo_class);
+		pr_err("failed to create device class\n");
+		error = PTR_ERR(fifo_class);
 		goto unregister;
 	}
 
 	cdev_init(&cdev, &fops);
-	int add_res = cdev_add(&cdev, MAJOR(dev_nums), DEVICE_COUNT);
+	int add_res = cdev_add(&cdev, dev_nums, DEVICE_COUNT);
 	if (add_res < 0) {
-		pr_info("failed to create class\n");
+		pr_err("failed to create class\n");
 		error = add_res;
 		goto class_clear;
 	}
 
-	fifo_device = device_create(fifo_class, NULL, MAJOR(dev_nums), NULL, DEVICE_NAME);
+	fifo_device = device_create(fifo_class, NULL, dev_nums, NULL, DEVICE_NAME);
 	if (IS_ERR(fifo_device)) {
-		pr_info("failed to create device\n");
-		error = PTR_ERROR(fifo_device);
+		pr_err("failed to create device\n");
+		error = PTR_ERR(fifo_device);
 		goto cdev_clear;
 	}
 
-	fifo_cdev = fifo_init();
+	fifo_cdev = alloc_fifo();
 	if (!fifo_cdev) {
-		pr_info("failed to create fifo\n");
+		pr_err("failed to create fifo\n");
                 error = -ENOMEM;
                 goto cdev_clear;
 	}
@@ -230,19 +255,25 @@ cdev_clear:
 class_clear:
 	class_destroy(fifo_class);
 unregister:
-	unregister_chrdev_region(MAJOR(dev_nums), DEVICE_COUNT);
+	unregister_chrdev_region(dev_nums, DEVICE_COUNT);
 	return error;
-
 }
 
 
-void __exit fifo_exit() {
-	if (dev) {
-		device_destroy(class, MAJOR(dev_nums));
-		cdev_del(&cdev);
-		class_destroy(class);
-		unregister_chrdev_region(MAJOR(dev_nums), DEVICE_COUNT);
-		fifo_clear();
+void __exit fifo_exit(void) {
+	if (fifo_cdev) {
+		if (fifo_cdev) {
+        		clear_fifo(fifo_cdev);
+	    	}
+		if (fifo_device) {
+		        device_destroy(fifo_class, dev_nums);
+    		}
+    		cdev_del(&cdev);
+    		if (fifo_class) {
+        		class_destroy(fifo_class);
+    		}
+    		unregister_chrdev_region(dev_nums, DEVICE_COUNT);
+    		pr_info("fifo module unloaded\n");
 	}
 	pr_info("fifo module unloaded\n");
 }
@@ -250,3 +281,5 @@ void __exit fifo_exit() {
 module_init(fifo_init);
 module_exit(fifo_exit);
 MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Arthur05Gataullin");
+MODULE_DESCRIPTION("fifo analog chardev driver");
