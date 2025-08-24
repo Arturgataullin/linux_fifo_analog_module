@@ -41,17 +41,20 @@ static int fifo_open(struct inode* inode, struct file* file) {
 	while (atomic_cmpxchg(&already_open, 0, 1)) {
 		int is_sig;
 
-		wait_event_interruptible(waitq, !atomic_read(&already_open));
+		if (wait_event_interruptible(waitq, !atomic_read(&already_open))) {
+			return -ERESTARTSYS;
+		}
 		
 		//проверям, неблокируемый ли сигнал, если да, завершаем проц
-		for (int i = 0; i < _NSIG_WORDS && !is_sig; i++) {
+		/*for (int i = 0; i < _NSIG_WORDS && !is_sig; i++) {
 			is_sig = current->pending.signal.sig[i] & ~current->blocked.sig[i];
 		}
 			
 		if (is_sig) {
-			module_put(THIS_MODULE);
+			module_put(THIS_MODULE); //пропускаем fifo_close, поэтому нужно уменьшить счетчик использований
 			return -EINTR;
-		}		
+		}*/ 
+		//устревший способ проверки на неблокирующий сигнал(из методички), заменил на проверку возв знач wait_ev_interrupt 		
 	}
 	
 	return 0;
@@ -65,13 +68,14 @@ static int fifo_close(struct inode* inode, struct file* file) {
 }
 
 static int fifo_read(struct file* file, char __user *buf, size_t count, loff_t *offset) {
-	struct fifo_cdev dev = file->private_data; 
-
+	struct fifo_cdev *dev = file->private_data; 
 	int bytes_read = 0;
-	int err;
+	int err = 0;
 
-	while (atomic_cmpxchg(atomic_read(&already_open) && !FIFODATA_AVAILABLE(dev), 0, 1)) { //????
-		wait_event_interruptible(dev->read_queue, !atomic_read(&already_open) || FIFODATA_AVAILABLE(dev));
+	while (FIFO_BUF_IS_EMPTY(dev)) { //????
+		if (wait_event_interruptible(dev->read_queue, !FIFO_BUF_IS_EMPTY(dev))) {
+			return -ERESTARTSYS;
+		}
 	}
 
 	if (mutex_lock_interruptible(&dev->lock)) {
@@ -96,15 +100,51 @@ static int fifo_read(struct file* file, char __user *buf, size_t count, loff_t *
 		wake_up_interruptible(&dev->write_queue);
 	}
 
-	
+	mutex_unlock(&dev->lock);
+
+	if (err) return err;
 
 	return byted_read;
 }
 
+static int fifo_write(struct file* file, char __user *buf, size_t count, loff_t *offset) {
+	struct fifo_cdev *dev = file->private_data;
+	int bytes_write = 0, err;
+
+	while (FIFO_BUF_IS_FULL(dev)) {
+		if (wait_event_interruptible(dev->write_queue, !FIFO_BUF_IS_FULL(dev))) {
+			return -ERESTARTSYS;
+		}
+	}
+
+	if (mutex_lock_interruptible(&dev->lock)) {
+                return -ERESTARTSYS;
+        }
+
+	while (bytes_write < count) {
+		int chunk = min(tail - head, count);
+		if (copy_from_user(dev->buf + tail + bytes_write, buf, chunk)) {
+			err = -EFAULT;
+                        break;
+		}
+		bytes_write += chunk;
+		dev->tail += chunk;
+	}
+
+	mutex_unlock(&dev->lock);
+	
+	if (err) return err;
+
+	return bytes_write;
+
+}
+
 struct file_operations fops = {
 	.owner = THIS_MODULE,
-	.
-
+	.open = fifo_open,
+	.close = fifo_close,
+	.read = fifo_read,
+	.write = fifo_write
 };
 
 int __init fifo_init() {
