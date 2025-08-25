@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include <linux/ioctl.h>
 #include <linux/slab.h>
+#include <linux/version.h>
 
 #define DEVICE_COUNT 1
 #define CDEV_NAME "fifo_analog"
@@ -17,6 +18,10 @@
 
 #define FIFO_BUF_IS_EMPTY(dev) ((dev)->tail == (dev)->head) 
 #define FIFO_BUF_IS_FULL(dev) (((dev)->tail + 1) % BUF_SIZE == (dev)->head) //для кольцевого буфера
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+#define OLD_CLASS_INIT
+#endif
 
 //struct for fifo analog cdev
 struct fifo_cdev {
@@ -174,7 +179,7 @@ static ssize_t fifo_write(struct file* file, const char __user *buf, size_t coun
 	struct fifo_cdev *dev = fifo_cdev;
 	ssize_t bytes_write = 0;
 	int err = 0;
-	size_t free_space;
+	
 
 	if (mutex_lock_interruptible(&dev->lock)) {
                 return -ERESTARTSYS;
@@ -273,7 +278,11 @@ static int __init fifo_init(void) {
 		goto unregister;
 	}
 	
-	fifo_class = class_create(CLASS_NAME);
+	#ifdef OLD_CLASS_INIT
+		fifo_class = class_create(THIS_MODULE, CLASS_NAME);
+	#else 
+		fifo_class = class_create(CLASS_NAME);
+	#endif
 	if (IS_ERR(fifo_class)) { //IS_ERR макросс для проверки создания классов модулей
 		pr_err("failed to create device class\n");
 		error = PTR_ERR(fifo_class);
