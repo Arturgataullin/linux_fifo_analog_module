@@ -153,7 +153,7 @@ static ssize_t fifo_read(struct file* file, char __user *buf, size_t count, loff
 			break;
 		}
 
-		dev->head += (dev->head + chunk) % dev->size;
+		dev->head = (dev->head + chunk) % dev->size;
 		bytes_read += chunk;
 	}
 	
