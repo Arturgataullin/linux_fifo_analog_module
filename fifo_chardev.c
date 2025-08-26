@@ -30,7 +30,6 @@ struct fifo_cdev {
 	size_t head;
 	size_t tail;
 	size_t size;	
-	atomic_t already_use;
 	wait_queue_head_t read_queue;	
 	wait_queue_head_t write_queue;
 };
@@ -58,42 +57,20 @@ struct fifo_cdev* alloc_fifo(void) {
         fifo->size = BUF_SIZE;
 	fifo->head = 0;
     	fifo->tail = 0;
-	atomic_set(&fifo->already_use, 0);
 	mutex_init(&fifo->lock);
         return fifo;
 }
-/*
-static atomic_t already_open = ATOMIC_INIT(0);
-static atomic_t already_use = ATOMIC_INIT(0);
-*/
+
 static DECLARE_WAIT_QUEUE_HEAD(waitq);
 static struct fifo_cdev* fifo_cdev;
 
 static int fifo_open(struct inode* inode, struct file* file) {
-/*
-	if ((file->f_flags & O_NONBLOCK) && atomic_read(&already_open)) { //обработка откр с неблок флагом
-		return -EAGAIN;
-	}
-*/
 	try_module_get(THIS_MODULE); //защита от случайного удаления модуля, пока он используется
-/*
-	while (atomic_cmpxchg(&already_open, 0, 1)) {
-		//проверяю, неблокируемый ли сигнал, если да, завершаю проц
-		if (wait_event_interruptible(waitq, !atomic_read(&already_open))) {
-			module_put(THIS_MODULE);
-			return -ERESTARTSYS;
-		}	
-	}	
-*/
 	pr_info("fifo analog opened\n");
 	return 0;
 }
 
 static int fifo_close(struct inode* inode, struct file* file) {
-/*
-	atomic_set(&already_open, 0);
-	wake_up(&waitq);
-*/
 	module_put(THIS_MODULE);
 	pr_info("fifo analog closed\n");
 	return 0;
@@ -107,25 +84,6 @@ static ssize_t fifo_read(struct file* file, char __user *buf, size_t count, loff
 	if (mutex_lock_interruptible(&dev->lock)) {
                 return -ERESTARTSYS;
         }
-
-	while (atomic_cmpxchg(&dev->already_use, 0, 1)) {
-                mutex_unlock(&dev->lock);
-
-                //проверяю, неблокируемый ли сигнал, если да, завершаю проц
-                if (wait_event_interruptible(waitq, !atomic_read(&dev->already_use))) {
-                        return -ERESTARTSYS;
-                }
-
-                if (mutex_lock_interruptible(&dev->lock)) {
-                        return -ERESTARTSYS;
-                }
-
-        }
-
-	if (FIFO_BUF_IS_EMPTY(dev)) {
-                atomic_set(&dev->already_use, 0);
-                wake_up_interruptible(&waitq);
-        }
 	
 	while (FIFO_BUF_IS_EMPTY(dev)) {
 		mutex_unlock(&dev->lock);
@@ -138,8 +96,6 @@ static ssize_t fifo_read(struct file* file, char __user *buf, size_t count, loff
                 	return -ERESTARTSYS;
         	}	
 	}
-
-        atomic_set(&dev->already_use, 1);
 	
 	while (bytes_read < count && !FIFO_BUF_IS_EMPTY(dev)) {
 		size_t chunk, available;
@@ -162,7 +118,6 @@ static ssize_t fifo_read(struct file* file, char __user *buf, size_t count, loff
 		bytes_read += chunk;
 	}
 	
-	atomic_set(&dev->already_use, 0);
 	if (bytes_read > 0) {
 		wake_up_interruptible(&dev->write_queue);
 	}
@@ -178,30 +133,11 @@ static ssize_t fifo_read(struct file* file, char __user *buf, size_t count, loff
 static ssize_t fifo_write(struct file* file, const char __user *buf, size_t count, loff_t *offset) {
 	struct fifo_cdev *dev = fifo_cdev;
 	ssize_t bytes_write = 0;
-	int err = 0;
-	
+	int err = 0;	
 
 	if (mutex_lock_interruptible(&dev->lock)) {
                 return -ERESTARTSYS;
         }
-
-	while (atomic_cmpxchg(&dev->already_use, 0, 1)) {
-                mutex_unlock(&dev->lock);
-                //проверяю, неблокируемый ли сигнал, если да, завершаю проц
-                if (wait_event_interruptible(waitq, !atomic_read(&dev->already_use))) {
-                        return -ERESTARTSYS;
-                }
-
-                if (mutex_lock_interruptible(&dev->lock)) {
-                        return -ERESTARTSYS;
-                }
-
-        }
-
-	if (FIFO_BUF_IS_FULL(dev)) {
-		atomic_set(&dev->already_use, 0);
-		wake_up_interruptible(&waitq);
-	}
 
 	while (FIFO_BUF_IS_FULL(dev)) {
 		mutex_unlock(&dev->lock);
@@ -214,8 +150,6 @@ static ssize_t fifo_write(struct file* file, const char __user *buf, size_t coun
         	        return -ERESTARTSYS;
 	        }
 	}
-
-	atomic_set(&dev->already_use, 1);
 
 	while (bytes_write < count && !FIFO_BUF_IS_FULL(dev)) {
 		size_t chunk, available;
@@ -241,11 +175,9 @@ static ssize_t fifo_write(struct file* file, const char __user *buf, size_t coun
 		dev->tail = (dev->tail + chunk) % dev->size;
 	}
 
-	atomic_set(&dev->already_use, 0);
 	if (bytes_write > 0) {
                 wake_up_interruptible(&dev->read_queue);
         }
-
 
 	mutex_unlock(&dev->lock);
 	
