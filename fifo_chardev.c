@@ -9,11 +9,14 @@
 #include <linux/ioctl.h>
 #include <linux/slab.h>
 #include <linux/version.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 
 #define DEVICE_COUNT 1
 #define CDEV_NAME "fifo_analog"
-#define CLASS_NAME "fifo_class"
+#define CLASS_NAME "fifo_cdev_class"
 #define DEVICE_NAME "fifo_analog"
+#define FIFO_PROC_NAME "fifo_buf"
 #define BUF_SIZE 10
 
 #define FIFO_BUF_IS_EMPTY(dev) ((dev)->tail == (dev)->head) 
@@ -196,8 +199,13 @@ struct file_operations fops = {
 	.write = fifo_write,
 };
 
+static int fifo_proc_show(struct seq_file *m, void *v) {
+	seq_printf(m, "Buf: %s\n", fifo_cdev->buf);
+	return 0;
+}
+
 static dev_t dev_nums; //major minor pair struct
-static struct class *fifo_class; //благодаря ему автоматически создается файл устр в /dev
+static struct class *fifo_class = NULL; //благодаря ему автоматически создается файл устр в /dev
 static struct device* fifo_device; //каждое устройства в linux представлено таким объектом
 static struct cdev cdev; //главный файл символьного устр., связываю major номер и fops
 
@@ -209,12 +217,13 @@ static int __init fifo_init(void) {
 		error = alloc_res;
 		goto unregister;
 	}
-	
-	#ifdef OLD_CLASS_INIT
-		fifo_class = class_create(THIS_MODULE, CLASS_NAME);
-	#else 
-		fifo_class = class_create(CLASS_NAME);
-	#endif
+	if (!fifo_class) {
+		#ifdef OLD_CLASS_INIT
+			fifo_class = class_create(THIS_MODULE, CLASS_NAME);
+		#else 
+			fifo_class = class_create(CLASS_NAME);
+		#endif
+	}
 	if (IS_ERR(fifo_class)) { //IS_ERR макросс для проверки создания классов модулей
 		pr_err("failed to create device class\n");
 		error = PTR_ERR(fifo_class);
@@ -242,16 +251,23 @@ static int __init fifo_init(void) {
                 error = -ENOMEM;
                 goto cdev_clear;
 	}
-
+	if (!proc_create_single(FIFO_PROC_NAME, 0644, NULL, fifo_proc_show)) {
+		pr_err("failed to create proc\n");
+		error = -ENOMEM;
+		goto remove_proc;
+	}
 	pr_info("fifo module loaded\n");
 	return 0;
 
+remove_proc:
+	remove_proc_entry(FIFO_PROC_NAME, NULL);
 cdev_clear:
 	cdev_del(&cdev);
 class_clear:
 	class_destroy(fifo_class);
 unregister:
 	unregister_chrdev_region(dev_nums, DEVICE_COUNT);
+
 	return error;
 }
 
@@ -269,6 +285,7 @@ void __exit fifo_exit(void) {
         		class_destroy(fifo_class);
     		}
     		unregister_chrdev_region(dev_nums, DEVICE_COUNT);
+		remove_proc_entry(FIFO_PROC_NAME, NULL);
     		pr_info("fifo module unloaded\n");
 	}
 	pr_info("fifo module unloaded\n");
