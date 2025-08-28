@@ -8,4 +8,5 @@ buf size is 10 b, so you can put 10 symbs without reading, after that write proc
 
 if process is sleep, you can end it by Ctrl+z -> jobs (get id of stopped proc) -> kill %id 
 
-
+P.S. you can read fifo bufer file (/proc/fifo_buf), for example cat /proc/fifo_buf
+after insmod, change file access roots by sudo chmod 666 /dev/fifo_analog
