@@ -200,13 +200,15 @@ struct file_operations fops = {
 };
 
 static int fifo_proc_show(struct seq_file *m, void *v) {
+	mutex_lock_interruptible(&fifo_cdev->lock);
 	seq_printf(m, "Buf: %s\n", fifo_cdev->buf);
+	mutex_unlock(&fifo_cdev->lock);
 	return 0;
 }
 
 static dev_t dev_nums; //major minor pair struct
-static struct class *fifo_class = NULL; //благодаря ему автоматически создается файл устр в /dev
-static struct device* fifo_device; //каждое устройства в linux представлено таким объектом
+static struct class *fifo_class = NULL;
+static struct device* fifo_device;
 static struct cdev cdev; //главный файл символьного устр., связываю major номер и fops
 
 static int __init fifo_init(void) {
@@ -266,7 +268,7 @@ cdev_clear:
 class_clear:
 	class_destroy(fifo_class);
 unregister:
-	unregister_chrdev_region(dev_nums, DEVICE_COUNT);
+	unregister_chrdev_region(dev_nums, DEVICE_COUNT); //должна вызывать только дл валидного dev_nums
 
 	return error;
 }
