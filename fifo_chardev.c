@@ -64,7 +64,7 @@ struct fifo_cdev* alloc_fifo(void) {
         return fifo;
 }
 
-static DECLARE_WAIT_QUEUE_HEAD(waitq);
+
 static struct fifo_cdev* fifo_cdev;
 
 static int fifo_open(struct inode* inode, struct file* file) {
@@ -211,13 +211,18 @@ static struct class *fifo_class = NULL;
 static struct device* fifo_device;
 static struct cdev cdev; //главный файл символьного устр., связываю major номер и fops
 
+static bool cdev_added = false;
+static bool device_created = false;
+static bool class_created = false;
+static bool proc_entry_created = false;
+
 static int __init fifo_init(void) {
 	int error;
 	int alloc_res = alloc_chrdev_region(&dev_nums, 0, DEVICE_COUNT, CDEV_NAME); //регитсрую major и minor номеры в ядре
 	if (alloc_res < 0) {
 		pr_err("failed to allocate device number\n");
 		error = alloc_res;
-		goto unregister;
+		return error;
 	}
 	if (!fifo_class) {
 		#ifdef OLD_CLASS_INIT
@@ -229,6 +234,7 @@ static int __init fifo_init(void) {
 	if (IS_ERR(fifo_class)) { //IS_ERR макросс для проверки создания классов модулей
 		pr_err("failed to create device class\n");
 		error = PTR_ERR(fifo_class);
+        fifo_class = NULL;
 		goto unregister;
 	}
 
@@ -275,22 +281,16 @@ unregister:
 
 
 void __exit fifo_exit(void) {
-	if (fifo_cdev) {
-		if (fifo_cdev) {
-        		clear_fifo(fifo_cdev);
-	    	}
-		if (fifo_device) {
-		        device_destroy(fifo_class, dev_nums);
-    		}
-    		cdev_del(&cdev);
-    		if (fifo_class) {
-        		class_destroy(fifo_class);
-    		}
-    		unregister_chrdev_region(dev_nums, DEVICE_COUNT);
-		remove_proc_entry(FIFO_PROC_NAME, NULL);
-    		pr_info("fifo module unloaded\n");
-	}
-	pr_info("fifo module unloaded\n");
+    clear_fifo(fifo_cdev);
+    device_destroy(fifo_class, dev_nums);
+    cdev_del(&cdev);
+    if (fifo_class) {
+        class_destroy(fifo_class);
+        fifo_class = NULL;
+    }
+    unregister_chrdev_region(dev_nums, DEVICE_COUNT);
+	remove_proc_entry(FIFO_PROC_NAME, NULL);
+    pr_info("fifo module unloaded\n");
 }
 
 module_init(fifo_init);
